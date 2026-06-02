@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <title>플레이스토리 - 데이터 요청 목록</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Helvetica Neue", sans-serif;
+            margin: 0;
+            padding: 24px;
+            background: #f6f7f9;
+            color: #1f2328;
+        }
+        h1 {
+            font-size: 20px;
+            margin: 0 0 16px;
+        }
+        .toolbar {
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            margin-bottom: 16px;
+        }
+        button.primary {
+            background: #1f6feb;
+            color: white;
+            border: none;
+            padding: 8px 16px;
+            border-radius: 6px;
+            font-size: 14px;
+            cursor: pointer;
+        }
+        button.primary:disabled {
+            background: #9ca3af;
+            cursor: not-allowed;
+        }
+        .conn {
+            font-size: 12px;
+            color: #6b7280;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+        }
+        .dot { width: 8px; height: 8px; border-radius: 50%; background: #9ca3af; }
+        .dot.on  { background: #16a34a; }
+        .dot.off { background: #dc2626; }
+
+        table {
+            width: 100%;
+            border-collapse: collapse;
+            background: white;
+            border-radius: 8px;
+            overflow: hidden;
+            box-shadow: 0 1px 2px rgba(0,0,0,0.04);
+            font-size: 13px;
+        }
+        th, td {
+            padding: 10px 12px;
+            text-align: left;
+            border-bottom: 1px solid #eef0f3;
+        }
+        th {
+            background: #fafbfc;
+            font-weight: 600;
+            color: #57606a;
+        }
+        tr:last-child td { border-bottom: none; }
+
+        .badge {
+            display: inline-block;
+            padding: 2px 8px;
+            border-radius: 12px;
+            font-size: 11px;
+            font-weight: 600;
+        }
+        .badge.PENDING    { background: #f3f4f6; color: #57606a; }
+        .badge.PROCESSING { background: #fef3c7; color: #92400e; }
+        .badge.DONE       { background: #dcfce7; color: #166534; }
+        .badge.FAILED     { background: #fee2e2; color: #991b1b; }
+
+        .filepath { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 12px; color: #57606a; }
+        a.dl { color: #1f6feb; text-decoration: none; }
+        a.dl:hover { text-decoration: underline; }
+
+        .empty {
+            text-align: center;
+            color: #9ca3af;
+            padding: 32px;
+            background: white;
+            border-radius: 8px;
+        }
+    </style>
+</head>
+<body>
+    <h1>데이터 요청 목록</h1>
+
+    <div class="toolbar">
+        <button id="createBtn" class="primary">엑셀 생성 요청</button>
+        <span class="conn">
+            <span id="connDot" class="dot"></span>
+            <span id="connText">연결 중...</span>
+        </span>
+    </div>
+
+    <div id="tableWrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Job ID</th>
+                    <th>요청일시</th>
+                    <th>시작시간</th>
+                    <th>완료시간</th>
+                    <th>상태</th>
+                    <th>파일 경로</th>
+                    <th>다운로드</th>
+                </tr>
+            </thead>
+            <tbody id="tbody"></tbody>
+        </table>
+        <div id="emptyMsg" class="empty" style="display:none;">아직 요청이 없습니다.</div>
+    </div>
+
+<script>
+    const tbody = document.getElementById('tbody');
+    const createBtn = document.getElementById('createBtn');
+    const connDot = document.getElementById('connDot');
+    const connText = document.getElementById('connText');
+    const emptyMsg = document.getElementById('emptyMsg');
+
+    const jobs = new Map();  // jobId -> job
+
+    function fmt(ts) {
+        if (!ts) return '-';
+        return ts.replace('T', ' ').slice(0, 19);
+    }
+
+    function render() {
+        const sorted = [...jobs.values()].sort((a, b) => b.id - a.id);
+        tbody.innerHTML = sorted.map(j => `
+            <tr>
+                <td>${j.id}</td>
+                <td>${fmt(j.createdAt)}</td>
+                <td>${fmt(j.startedAt)}</td>
+                <td>${fmt(j.completedAt)}</td>
+                <td><span class="badge ${j.status}">${j.status}</span></td>
+                <td class="filepath">${j.filePath || '-'}</td>
+                <td>${j.status === 'DONE'
+                    ? `<a class="dl" href="/api/jobs/${j.id}/download">다운로드</a>`
+                    : '-'}</td>
+            </tr>
+        `).join('');
+
+        emptyMsg.style.display = sorted.length === 0 ? 'block' : 'none';
+
+        const hasActive = sorted.some(j => j.status === 'PENDING' || j.status === 'PROCESSING');
+        createBtn.disabled = hasActive;
+        createBtn.textContent = hasActive ? '처리 중...' : '엑셀 생성 요청';
+    }
+
+    function upsert(job) {
+        jobs.set(job.id, job);
+        render();
+    }
+
+    // 상태는 PENDING -> PROCESSING -> DONE/FAILED 순으로만 진행된다.
+    // 스냅샷(REST)이 더 최신인 라이브(SSE) 상태를 거꾸로 덮어쓰지 않도록 단계를 비교한다.
+    function statusRank(s) {
+        return { PENDING: 0, PROCESSING: 1, DONE: 2, FAILED: 2 }[s] ?? -1;
+    }
+
+    async function loadInitial() {
+        const res = await fetch('/api/jobs');
+        const list = await res.json();
+        list.forEach(j => {
+            const cur = jobs.get(j.id);
+            if (!cur || statusRank(j.status) >= statusRank(cur.status)) {
+                jobs.set(j.id, j);
+            }
+        });
+        render();
+    }
+
+    function connectSse() {
+        const sse = new EventSource('/api/jobs/stream');
+        sse.onopen = () => {
+            connDot.className = 'dot on';
+            connText.textContent = '실시간 연결됨';
+            // 구독이 열린 뒤 스냅샷을 받아 '연결~로드' 사이 이벤트 유실을 막는다.
+            // 재연결 시에도 호출되어 끊긴 동안 놓친 변경을 다시 맞춘다.
+            loadInitial();
+        };
+        sse.onerror = () => {
+            connDot.className = 'dot off';
+            connText.textContent = '연결 끊김 (자동 재연결)';
+        };
+        sse.addEventListener('job-update', (e) => {
+            upsert(JSON.parse(e.data));
+        });
+    }
+
+    createBtn.addEventListener('click', async () => {
+        createBtn.disabled = true;
+        try {
+            const res = await fetch('/api/jobs', { method: 'POST' });
+            if (!res.ok) {
+                alert('요청 실패: ' + res.status);
+            }
+            // 성공 시엔 SSE로 곧 들어옴 (중복 차단은 버튼 disable이 최소한으로만 함)
+        } catch (e) {
+            alert('네트워크 오류: ' + e.message);
+        } finally {
+            // 성공/실패 모두 현재 jobs 기준으로 버튼을 재계산한다.
+            // (에러 시 SSE 이벤트가 안 오므로 여기서 잠금을 풀어줘야 함)
+            render();
+        }
+    });
+
+    connectSse();
+</script>
+</body>
+</html>
